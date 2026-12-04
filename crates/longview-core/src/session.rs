@@ -80,6 +80,14 @@ impl Session {
     }
 
     fn open_target(&mut self, target: OpenTarget) -> Result<Opened, String> {
+        self.open_target_with_listing(target, Workspace::list)
+    }
+
+    fn open_target_with_listing(
+        &mut self,
+        target: OpenTarget,
+        list: impl FnOnce(&Workspace) -> Result<Folder, String>,
+    ) -> Result<Opened, String> {
         // Validate everything before committing either the session or its saved target.
         let (workspace, file, target) = match target {
             OpenTarget::Folder(path) => {
@@ -101,7 +109,36 @@ impl Session {
                 (workspace, Some(name), OpenTarget::File(path))
             }
         };
-        let folder = workspace.list()?;
+        let folder = match list(&workspace) {
+            Ok(folder) => folder,
+            Err(error) => {
+                // A folder index is optional when the user explicitly opens one note.
+                // Keep the validated note accessible, even if its surrounding tree is
+                // too large or a different entry cannot be read.
+                let name = file.as_ref().ok_or(error.clone())?;
+                let metadata = crate::metadata::read_metadata(&workspace.root.join(name));
+                Folder {
+                    name: workspace
+                        .root
+                        .file_name()
+                        .unwrap_or(workspace.root.as_os_str())
+                        .to_string_lossy()
+                        .into_owned(),
+                    entries: vec![crate::Entry {
+                        path: name.clone(),
+                        name: name.clone(),
+                        kind: "note",
+                        title: metadata
+                            .properties
+                            .get("title")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        tags: metadata.tags,
+                    }],
+                    listing_error: Some(error),
+                }
+            }
+        };
         self.remember(target)?;
         self.workspace = Some(workspace);
         Ok(Opened { folder, file })
@@ -168,8 +205,8 @@ impl Session {
         let repair = || -> Result<(), String> {
             if let Some(OpenTarget::File(file)) = self.load_config()?.last_opened {
                 if let Ok(rest) = file.strip_prefix(&from) {
-                    let base =
-                        fs::canonicalize(workspace.root.join(&target)).map_err(|e| e.to_string())?;
+                    let base = fs::canonicalize(workspace.root.join(&target))
+                        .map_err(|e| e.to_string())?;
                     let moved = if rest.as_os_str().is_empty() {
                         base
                     } else {
@@ -284,6 +321,56 @@ mod tests {
                 .file,
             opened.file
         );
+    }
+
+    #[test]
+    fn opening_a_file_does_not_require_a_successful_parent_folder_scan() {
+        let (home, _, note) = sample();
+        let mut session = Session::for_home(home.path());
+        let opened = session
+            .open_target_with_listing(OpenTarget::File(note), |_| {
+                Err("This folder contains more than 50,000 items. Open a smaller folder.".into())
+            })
+            .unwrap();
+        assert_eq!(opened.file.as_deref(), Some("Café walk.md"));
+        assert!(opened
+            .folder
+            .listing_error
+            .as_deref()
+            .unwrap()
+            .contains("50,000"));
+        assert_eq!(opened.folder.entries[0].path, "Café walk.md");
+        assert_eq!(
+            session.read_note("Café walk.md", false).unwrap(),
+            "# A quiet walk"
+        );
+        session
+            .workspace()
+            .unwrap()
+            .save_note("Café walk.md", "# Edited", "# A quiet walk")
+            .unwrap();
+        assert_eq!(
+            session.read_note("Café walk.md", false).unwrap(),
+            "# Edited"
+        );
+        assert_eq!(
+            session.load_config().unwrap().last_opened,
+            Some(OpenTarget::File(
+                fs::canonicalize(session.workspace().unwrap().root.join("Café walk.md")).unwrap()
+            ))
+        );
+    }
+
+    #[test]
+    fn opening_a_folder_still_reports_a_failed_scan() {
+        let (home, folder, _) = sample();
+        let mut session = Session::for_home(home.path());
+        let result = session.open_target_with_listing(OpenTarget::Folder(folder), |_| {
+            Err("Folder scan failed".into())
+        });
+        assert_eq!(result.err().as_deref(), Some("Folder scan failed"));
+        assert!(session.workspace().is_err());
+        assert!(session.load_config().unwrap().last_opened.is_none());
     }
     #[test]
     fn in_app_file_and_folder_opening_replace_each_other() {

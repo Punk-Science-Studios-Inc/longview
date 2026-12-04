@@ -18,6 +18,7 @@ try {
     if (-not (Test-Path -LiteralPath $longviewSource -PathType Leaf)) { throw "Build missing: $longviewSource" }
     New-Item -ItemType Directory -Path $longviewBin -Force | Out-Null
     Copy-Item -LiteralPath $longviewSource -Destination $longviewDestination -Force
+    & (Join-Path $PSScriptRoot 'register-windows-file-associations.ps1') -ExecutablePath $longviewDestination
 
     $longviewUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $longviewPathEntries = @($longviewUserPath -split ';' | Where-Object { $_ })

@@ -26,6 +26,7 @@ pub struct Entry {
 pub struct Folder {
     pub name: String,
     pub entries: Vec<Entry>,
+    pub listing_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,7 +84,7 @@ impl Workspace {
             });
             if entries.len() > 50_000 {
                 return Err(
-                    "This folder contains more than 50,000 items. Open a smaller folder.".into(),
+                    "This folder contains more than 50,000 items across its subfolders. Open a smaller folder.".into(),
                 );
             }
         }
@@ -96,6 +97,7 @@ impl Workspace {
                 .to_string_lossy()
                 .into_owned(),
             entries,
+            listing_error: None,
         })
     }
 

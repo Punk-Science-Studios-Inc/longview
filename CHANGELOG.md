@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Open a directly selected note even if its surrounding folder cannot be listed; keep editing available and report the Files limitation separately.
+- Register Markdown file associations in desktop packages and the Windows command-line installer; repair existing Longview associations to use the installed executable.
 - Keep renamed notes editable if the last-opened setting cannot be saved, and show a warning.
 - Use the focused tree row as the creation target; Files filter Enter skips hidden rows.
 - Give the unsaved-changes, image, and delete dialogs accessible names.

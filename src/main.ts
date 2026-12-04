@@ -18,7 +18,7 @@ import './style.css';
 interface Entry { path: string; name: string; kind: 'folder' | 'note' | 'image' | 'file'; tags: string[]; title: string | null }
 interface NoteMetadata { properties: Record<string, unknown>; tags: string[]; error: string | null }
 interface ParsedNote { body: string; metadata: NoteMetadata }
-interface Folder { name: string; entries: Entry[] }
+interface Folder { name: string; entries: Entry[]; listing_error: string | null }
 interface Opened { folder: Folder; file: string | null }
 interface SearchHit { path: string; line: number; column: number; length: number; before: string; matched: string; after: string }
 interface SearchResults { hits: SearchHit[]; truncated: boolean; skipped: number }
@@ -136,6 +136,7 @@ async function applyOpened(opened: Opened) {
   else {
     showEmpty('A little room to grow.', 'This folder has no Markdown files yet.', 'new');
   }
+  if (folder.listing_error) notice(`Your note is open. Files could not list its surrounding folder. ${folder.listing_error}`);
 }
 async function chooseTarget(kind: 'file' | 'folder') {
   if (!native) { notice('Run npm run tauri dev to open real folders in the desktop app.'); return; }
@@ -320,7 +321,7 @@ function renderTree() {
   if (!tree.childElementCount) tree.textContent = q || activeTag ? 'No matching files. Clear the tag or text filter to see more.' : 'No files in this folder.';
   const total = folder.entries.filter(e => e.kind === 'note').length, shown = leaves.filter(e => e.kind === 'note').length;
   const noun = total === 1 ? 'note' : 'notes';
-  el('file-count').textContent = q || activeTag ? `${shown} of ${total} ${noun}` : `${total} ${noun}`;
+  el('file-count').textContent = folder.listing_error ? 'Only the open note is listed' : q || activeTag ? `${shown} of ${total} ${noun}` : `${total} ${noun}`;
 }
 
 function markdownContent(body: string): string {
@@ -613,6 +614,7 @@ async function describeInboundLinks(entry: Entry, description: string) {
   }
   if (deletingEntry !== entry || !el<HTMLDialogElement>('delete-dialog').open) return;
   el('delete-description').textContent = description
+    + (folder?.listing_error ? '\n\nOther notes could not be checked for links because the folder listing is unavailable.' : '')
     + (sources.length ? `\n\nLinks will break in ${sources.length} ${sources.length === 1 ? 'note' : 'notes'}: ${sources.join(', ')}.` : '')
     + (skipped ? `\n\nCould not check links in ${skipped} ${skipped === 1 ? 'note' : 'notes'}.` : '');
   el<HTMLButtonElement>('confirm-delete').disabled = false;

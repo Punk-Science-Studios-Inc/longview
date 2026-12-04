@@ -20,6 +20,8 @@ From this checkout, run PowerShell:
 
 This builds the release executable and installs it as `~/.local/bin/lv.exe`, ensuring that directory is on your user PATH. Then run `lv`, `lv "C:\\path\\to\\note.md"`, or `lv "C:\\path\\to\\folder"`. Open a new terminal if it has an older PATH. Run the installer again after updating the source. This command-line installation is independent of the graphical installers.
 
+The installer also registers Longview for `.md` and `.markdown` files in Windows Open With and Default apps. Existing Longview associations that point into a source checkout are repaired to use the installed `lv.exe`. To choose Longview as the default for Markdown, use **Settings > Apps > Default apps**. To repair registration without rebuilding, run `./scripts/register-windows-file-associations.ps1`; add `-Check` to verify that `.md` files open with the installed executable.
+
 ## Run
 
 Install Node.js, Rust, and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/), then:
@@ -47,6 +49,8 @@ longview "/path/to/Field notes/Journal/Coastal walk.md"
 With no argument, Longview restores the last successfully opened file or folder. The configuration is stored at **`~/.config/longview/config.json`** on every platform, including Windows and macOS. An explicit command-line path takes precedence over the saved target. Missing targets or unreadable configuration produce an error in the window; Open File or Open Folder can select a replacement.
 
 Opening a folder shows the Files column and previews the first note without replacing the saved folder target. Explicitly selecting a note from the tree, search, or a document link saves that file as the most recently opened target. Opening a file directly uses its parent folder for relative images and links.
+
+Opening one note still works if its surrounding folder cannot be listed, including when the recursive tree exceeds 50,000 items. In that case, Files lists only the open note and a notice explains the limitation. The note remains readable and editable. Opening a folder explicitly still requires a complete listing.
 
 ## First version
 
