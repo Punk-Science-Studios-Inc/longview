@@ -241,6 +241,7 @@ function makeFile(entry: Entry) {
   const label = document.createElement('span'); label.textContent = entry.name;
   button.append(icon(entry.kind === 'image' ? 'image' : entry.kind === 'note' ? 'note' : 'file'), label); button.title = entry.path;
   if (entry.path === path) button.setAttribute('aria-current', 'page');
+  button.onfocus = () => setTreeSelection(entry);
   button.onclick = () => { setTreeSelection(entry); if (entry.kind === 'note') navigate(entry.path); else if (entry.kind === 'image') void inspectImage(entry.path, entry.name); else showInExplorer(entry.path); };
   button.oncontextmenu = event => { event.preventDefault(); setTreeSelection(entry); openFileMenu(entry, button, event.clientX, event.clientY); };
   button.onkeydown = event => {
@@ -305,6 +306,7 @@ function renderTree() {
       const label = document.createElement('span'); label.textContent = entry.name;
       summary.append(icon('chevron'), label); details.append(summary);
       if (treeSelection?.path === entry.path) summary.classList.add('selected');
+      summary.onfocus = () => setTreeSelection(entry, summary);
       summary.onclick = () => setTreeSelection(entry, summary);
       summary.oncontextmenu = event => { event.preventDefault(); setTreeSelection(entry, summary); openFileMenu(entry, summary, event.clientX, event.clientY); };
       summary.onkeydown = event => {
@@ -688,14 +690,14 @@ async function confirmRename(entry: Entry, raw: string, fail: (message: string) 
   if (busy || saving) return;
   busy = true;
   try {
-    const next = await invoke<string>('rename_entry', { path: entry.path, name });
+    const renamed = await invoke<{ path: string; warning: string | null }>('rename_entry', { path: entry.path, name });
     el<HTMLDialogElement>('new-dialog').close(); renaming = null;
-    movePaths(entry.path, next);
+    movePaths(entry.path, renamed.path);
     folder = await invoke<Folder>('list_files');
     renderTree(); renderBreadcrumbs(); updateStatus();
     await renderNote();
     el('status').textContent = `Renamed ${entry.name} to ${name}`;
-    clearNotice();
+    clearNotice(); if (renamed.warning) notice(renamed.warning);
   } catch (e) { fail(humanError(String(e))); }
   finally { busy = false; }
 }
@@ -772,7 +774,7 @@ el('filter').addEventListener('keydown', event => {
   if (event.key === 'ArrowDown') { event.preventDefault(); treeRows()[0]?.focus(); }
   else if (event.key === 'Enter') {
     event.preventDefault();
-    const first = el('tree').querySelector<HTMLButtonElement>('button.file');
+    const first = treeRows().find(row => row.matches('button.file'));
     first?.click();
   }
 });

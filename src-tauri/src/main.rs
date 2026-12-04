@@ -2,7 +2,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use longview_core::{
     search::{SearchDraft, SearchResults},
-    session::{Opened, Session},
+    session::{Opened, Renamed, Session},
     Folder, Workspace,
 };
 use std::{ffi::OsString, sync::Mutex};
@@ -99,7 +99,7 @@ async fn delete_entry(path: String, state: State<'_, AppState>) -> Result<Option
 }
 
 #[tauri::command]
-fn rename_entry(path: String, name: String, state: State<'_, AppState>) -> Result<String, String> {
+fn rename_entry(path: String, name: String, state: State<'_, AppState>) -> Result<Renamed, String> {
     with_session(&state, |session| session.rename_entry(&path, &name))
 }
 

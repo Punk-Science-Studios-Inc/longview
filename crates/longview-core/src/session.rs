@@ -27,6 +27,12 @@ pub struct Opened {
     pub file: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct Renamed {
+    pub path: String,
+    pub warning: Option<String>,
+}
+
 pub struct Session {
     workspace: Option<Workspace>,
     config_path: PathBuf,
@@ -144,26 +150,43 @@ impl Session {
     }
 
     /// Rename an item and keep the remembered note pointing at it, or at its new folder.
-    pub fn rename_entry(&self, relative: &str, new_name: &str) -> Result<String, String> {
+    pub fn rename_entry(&self, relative: &str, new_name: &str) -> Result<Renamed, String> {
+        self.rename_entry_with(relative, new_name, |target| self.remember(target))
+    }
+
+    fn rename_entry_with(
+        &self,
+        relative: &str,
+        new_name: &str,
+        remember: impl FnOnce(OpenTarget) -> Result<(), String>,
+    ) -> Result<Renamed, String> {
         let workspace = self.workspace()?;
         let from = workspace.managed_entry(relative, "renamed")?;
         let target = workspace.rename_entry(relative, new_name)?;
-        if let Ok(Config {
-            last_opened: Some(OpenTarget::File(file)),
-        }) = self.load_config()
-        {
-            if let Ok(rest) = file.strip_prefix(&from) {
-                let base =
-                    fs::canonicalize(workspace.root.join(&target)).map_err(|e| e.to_string())?;
-                let moved = if rest.as_os_str().is_empty() {
-                    base
-                } else {
-                    base.join(rest)
-                };
-                self.remember(OpenTarget::File(moved))?;
+        // Once the disk rename succeeds, the UI must receive the new path even if
+        // updating the last-opened setting fails, so an active draft remains savable.
+        let repair = || -> Result<(), String> {
+            if let Some(OpenTarget::File(file)) = self.load_config()?.last_opened {
+                if let Ok(rest) = file.strip_prefix(&from) {
+                    let base =
+                        fs::canonicalize(workspace.root.join(&target)).map_err(|e| e.to_string())?;
+                    let moved = if rest.as_os_str().is_empty() {
+                        base
+                    } else {
+                        base.join(rest)
+                    };
+                    remember(OpenTarget::File(moved))?;
+                }
             }
-        }
-        Ok(target)
+            Ok(())
+        };
+        let warning = repair().err().map(|error| {
+            format!("Item renamed, but the last-opened setting could not be updated: {error}")
+        });
+        Ok(Renamed {
+            path: target,
+            warning,
+        })
     }
 
     fn load_config(&self) -> Result<Config, String> {
@@ -387,7 +410,8 @@ mod tests {
         assert_eq!(
             session
                 .rename_entry("Café walk.md", "Shore walk.md")
-                .unwrap(),
+                .unwrap()
+                .path,
             "Shore walk.md"
         );
         assert_eq!(
@@ -401,6 +425,41 @@ mod tests {
         assert_eq!(
             session.startup(&[]).unwrap().unwrap().file.as_deref(),
             Some("entry.md")
+        );
+    }
+
+    #[test]
+    fn successful_rename_returns_the_new_path_when_config_write_fails() {
+        let (home, folder, note) = sample();
+        let mut session = Session::for_home(home.path());
+        session.open_path(&note).unwrap();
+        let renamed = session
+            .rename_entry_with("Café walk.md", "Shore walk.md", |target| {
+                // The setting was readable, but its destination becomes unwritable
+                // before persistence. This fails on Windows and Unix without chmod.
+                fs::remove_file(&session.config_path).unwrap();
+                fs::create_dir(&session.config_path).unwrap();
+                session.remember(target)
+            })
+            .unwrap();
+        assert_eq!(renamed.path, "Shore walk.md");
+        let warning = renamed.warning.unwrap();
+        assert!(warning.contains("Item renamed"));
+        assert!(warning.contains("Cannot save"));
+        assert!(!note.exists());
+        assert!(folder.join(&renamed.path).is_file());
+        assert_eq!(
+            session.read_note(&renamed.path, false).unwrap(),
+            "# A quiet walk"
+        );
+        session
+            .workspace()
+            .unwrap()
+            .save_note(&renamed.path, "# Unsaved draft", "# A quiet walk")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(folder.join(&renamed.path)).unwrap(),
+            "# Unsaved draft"
         );
     }
 

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep renamed notes editable if the last-opened setting cannot be saved, and show a warning.
+- Use the focused tree row as the creation target; Files filter Enter skips hidden rows.
+- Give the unsaved-changes, image, and delete dialogs accessible names.
 - Make displayed vault/file paths and Details links clickable, with file-explorer actions for every file and folder.
 - Show other file types and empty folders in Files; open folder and attachment links in the system file explorer.
 - Support absolute paths and file URLs, link-like properties, inline references, and linked images while preserving note navigation and scoped file access.

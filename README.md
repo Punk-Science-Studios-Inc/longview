@@ -63,7 +63,7 @@ Opening a folder shows the Files column and previews the first note without repl
 
 The original files remain the source of truth. Saves use a temporary file in the same directory and an atomic replacement. An external-edit check runs before replacement; this is not a distributed lock against other programs writing at precisely the same instant. Preserve backups as usual.
 
-This first version edits existing notes. Creating/renaming files, filesystem watching, backlinks, and installers are follow-up work. Refresh rescans the tree; it does not replace a note currently being edited. Hidden directories, symlinks, `node_modules`, and `target` are excluded from the tree. Markdown files must be UTF-8 and at most 5 MiB; images at most 20 MiB.
+Create and rename notes and folders from Files. Filesystem watching and backlinks remain follow-up work. Refresh rescans the tree; it does not replace a note currently being edited. Hidden directories, symlinks, `node_modules`, and `target` are excluded from the tree. Markdown files must be UTF-8 and at most 5 MiB; images at most 20 MiB.
 
 ## Structure
 
