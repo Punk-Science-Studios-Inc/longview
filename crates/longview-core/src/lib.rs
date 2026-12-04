@@ -143,6 +143,11 @@ impl Workspace {
     }
 
     fn deletable_entry(&self, relative: &str) -> Result<PathBuf, String> {
+        self.managed_entry(relative, "moved to Trash")
+    }
+
+    /// An existing note, image or folder inside the workspace that Files may delete or rename.
+    fn managed_entry(&self, relative: &str, action: &str) -> Result<PathBuf, String> {
         let relative_path = Path::new(relative);
         if relative_path.is_absolute()
             || relative_path.components().any(|c| {
@@ -159,17 +164,19 @@ impl Workspace {
             return Err("The item must be inside the open folder.".into());
         }
         if path == self.root {
-            return Err("The open folder itself cannot be moved to Trash.".into());
+            return Err(format!("The open folder itself cannot be {action}."));
         }
         if fs::symlink_metadata(self.root.join(relative))
             .map_err(|e| e.to_string())?
             .file_type()
             .is_symlink()
         {
-            return Err("Symbolic links cannot be deleted from Files.".into());
+            return Err(format!("Symbolic links cannot be {action} from Files."));
         }
         if path.is_file() && !is_markdown(&path) && image_mime(&path).is_none() {
-            return Err("Only Markdown files and supported images can be moved to Trash.".into());
+            return Err(format!(
+                "Only Markdown files and supported images can be {action}."
+            ));
         }
         Ok(path)
     }
@@ -212,6 +219,37 @@ impl Workspace {
             return Err(format!("“{name}” already exists."));
         }
         Ok(path)
+    }
+
+    /// Rename a note, image or folder within its own folder; returns the new relative path.
+    pub fn rename_entry(&self, relative: &str, new_name: &str) -> Result<String, String> {
+        let from = self.managed_entry(relative, "renamed")?;
+        validate_new_name(new_name)?;
+        let target = match Path::new(relative).parent().and_then(Path::to_str) {
+            Some(parent) if !parent.is_empty() => {
+                format!("{}/{new_name}", parent.replace('\\', "/"))
+            }
+            _ => new_name.to_owned(),
+        };
+        let to = from.parent().unwrap().join(new_name);
+        if let Ok(metadata) = fs::symlink_metadata(&to) {
+            // Windows resolves a case-only destination to the existing source.
+            if metadata.file_type().is_symlink()
+                || fs::canonicalize(&to).map_err(|e| e.to_string())? != from
+            {
+                return Err(format!("“{new_name}” already exists."));
+            }
+        }
+        if from.is_file() && is_markdown(&from) && !is_markdown(&to) {
+            return Err("Notes must keep a Markdown extension (.md or .markdown).".into());
+        }
+        if from.is_file() && image_mime(&from).is_some() && image_mime(&from) != image_mime(&to) {
+            return Err(
+                "Images must keep their original format. Rename does not convert images.".into(),
+            );
+        }
+        fs::rename(&from, &to).map_err(|e| e.to_string())?;
+        Ok(target)
     }
 
     pub fn create_folder(&self, relative: &str) -> Result<(), String> {
@@ -464,6 +502,76 @@ mod tests {
         assert!(workspace.deletable_entry("../outside").is_err());
         assert!(workspace.deletable_entry("data.txt").is_err());
         assert!(workspace.deletable_entry("missing").is_err());
+    }
+
+    #[test]
+    fn rename_preserves_image_format_and_allows_equivalent_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("photo.png"), "png bytes").unwrap();
+        fs::write(dir.path().join("photo.jpeg"), "jpeg bytes").unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        assert!(workspace.rename_entry("photo.png", "photo.jpg").is_err());
+        assert_eq!(
+            fs::read(dir.path().join("photo.png")).unwrap(),
+            b"png bytes"
+        );
+        assert!(!dir.path().join("photo.jpg").exists());
+        workspace.rename_entry("photo.jpeg", "renamed.jpg").unwrap();
+        assert_eq!(workspace.read_image("renamed.jpg").unwrap().0, "image/jpeg");
+    }
+
+    #[test]
+    fn rename_allows_capitalization_changes_without_overwriting_other_items() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("journal")).unwrap();
+        fs::write(dir.path().join("journal/café.md"), "draft").unwrap();
+        fs::write(dir.path().join("journal/other.md"), "keep").unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        workspace
+            .rename_entry("journal/café.md", "Café.md")
+            .unwrap();
+        workspace.rename_entry("journal", "Journal").unwrap();
+        let entries = workspace.list().unwrap().entries;
+        assert!(entries.iter().any(|entry| entry.path == "Journal/Café.md"));
+        assert!(workspace
+            .rename_entry("Journal/Café.md", "other.md")
+            .is_err());
+        assert_eq!(workspace.read_note("Journal/other.md").unwrap(), "keep");
+        assert_eq!(workspace.read_note("Journal/Café.md").unwrap(), "draft");
+    }
+
+    #[test]
+    fn rename_entry_keeps_items_in_their_folder_and_refuses_unsafe_names() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Journal")).unwrap();
+        fs::write(dir.path().join("Journal/entry.md"), "# Entry").unwrap();
+        fs::write(dir.path().join("Journal/other.md"), "# Other").unwrap();
+        fs::write(dir.path().join("photo.png"), "png").unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        assert_eq!(
+            workspace
+                .rename_entry("Journal/entry.md", "Day one.md")
+                .unwrap(),
+            "Journal/Day one.md"
+        );
+        assert!(dir.path().join("Journal/Day one.md").is_file());
+        assert!(!dir.path().join("Journal/entry.md").exists());
+        assert!(workspace
+            .rename_entry("Journal/Day one.md", "other.md")
+            .is_err());
+        assert!(workspace
+            .rename_entry("Journal/Day one.md", "Day one.txt")
+            .is_err());
+        assert!(workspace
+            .rename_entry("Journal/Day one.md", "../escape.md")
+            .is_err());
+        assert!(workspace
+            .rename_entry("Journal/Day one.md", "sub/escape.md")
+            .is_err());
+        assert!(workspace.rename_entry("photo.png", "photo.md").is_err());
+        assert!(workspace.rename_entry(".", "Renamed").is_err());
+        assert_eq!(workspace.rename_entry("Journal", "Diary").unwrap(), "Diary");
+        assert!(dir.path().join("Diary/Day one.md").is_file());
     }
 
     #[cfg(unix)]

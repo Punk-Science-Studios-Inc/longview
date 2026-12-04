@@ -4,11 +4,15 @@ import { EditorState } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { basicSetup } from 'codemirror';
 import { markdown } from '@codemirror/lang-markdown';
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { tags } from '@lezer/highlight';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { localTarget, headingId, linkTarget } from './paths';
 import { fileMatches } from './filter';
 import { parseEmbeds, resolveEmbed } from './embeds';
+import { icon, hydrateIcons } from './icons';
+import { isWithin, referencesEntry } from './references';
 import './style.css';
 
 interface Entry { path: string; name: string; kind: 'folder' | 'note' | 'image' | 'file'; tags: string[]; title: string | null }
@@ -25,6 +29,7 @@ let activeTag = '';
 let contextEntry: Entry | null = null, deletingEntry: Entry | null = null;
 let treeSelection: Entry | null = null;
 let newKind: 'file' | 'folder' = 'file';
+let renaming: Entry | null = null;
 const trashName = navigator.platform.startsWith('Win') ? 'Recycle Bin' : 'Trash';
 let busy = false, saving = false, generation = 0, editTimer: ReturnType<typeof setTimeout>;
 let searchVersion = 0, searchRunning = false, searchTimer: ReturnType<typeof setTimeout>;
@@ -33,18 +38,30 @@ const closedFolders = new Set<string>();
 let afterLeave: (() => Promise<void>) | null = null;
 const dirty = () => text !== original;
 const native = isTauri();
+hydrateIcons();
 
 const editorTheme = EditorView.theme({
-  '&': { height: '100%', backgroundColor: 'transparent', color: '#332e26', fontSize: '14px' },
-  '.cm-scroller': { fontFamily: 'ui-monospace, Consolas, monospace', lineHeight: '1.85', overflow: 'auto' },
-  '.cm-content': { padding: '26px 0 90px', maxWidth: '720px', margin: '0 auto', width: '100%' },
-  '.cm-line': { padding: '0 40px' }, '.cm-gutters': { display: 'none' },
-  '.cm-activeLine': { backgroundColor: '#ebe4d144' },
+  '&': { height: '100%', backgroundColor: 'transparent', color: '#332e26', fontSize: '17px' },
+  '.cm-scroller': { fontFamily: 'var(--reading)', lineHeight: '1.7', overflow: 'auto', scrollbarWidth: 'thin', scrollbarColor: '#cbbd9f transparent' },
+  '.cm-content': { padding: '40px 0 90px', maxWidth: 'calc(66ch + 84px)', margin: '0 auto', width: '100%' },
+  '.cm-line': { padding: '0 42px' }, '.cm-gutters': { display: 'none' },
+  '.cm-activeLine': { backgroundColor: 'transparent' },
   '.cm-cursor': { borderLeftColor: '#586343' },
   '&.cm-focused': { outline: 'none' },
   '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': { backgroundColor: '#d8d9b9' },
 });
-const extensions = [basicSetup, markdown(), EditorView.lineWrapping, editorTheme,
+// Markdown source in the reading palette: structure through weight and tone, never default blue.
+const editorHighlight = HighlightStyle.define([
+  { tag: tags.heading, color: 'var(--ink)', fontWeight: '600' },
+  { tag: [tags.strong], fontWeight: '650' },
+  { tag: [tags.emphasis], fontStyle: 'italic' },
+  { tag: [tags.link, tags.url], color: 'var(--accent)' },
+  { tag: [tags.processingInstruction, tags.meta, tags.contentSeparator, tags.labelName], color: 'var(--muted)' },
+  { tag: [tags.monospace], color: '#544c3f', fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '15px' },
+  { tag: [tags.quote], color: 'var(--muted)', fontStyle: 'italic' },
+  { tag: [tags.strikethrough], textDecoration: 'line-through' },
+]);
+const extensions = [basicSetup, markdown(), syntaxHighlighting(editorHighlight), EditorView.lineWrapping, editorTheme,
   keymap.of([{ key: 'Mod-s', run: () => { void save(); return true; } }]),
   EditorView.updateListener.of(update => {
     if (!update.docChanged) return;
@@ -57,14 +74,21 @@ function noteState(contents: string) {
   return EditorState.create({doc: contents, extensions: [...extensions, EditorState.lineSeparator.of(contents.includes('\r\n') ? '\r\n' : '\n')]});
 }
 
-function notice(message: unknown) { el('notice').hidden = false; el('notice').querySelector('span')!.textContent = String(message); }
+/** Turn operating-system error text into a sentence that says what happened and what to do. */
+function humanError(message: string) {
+  if (/os error [23]\b|No such file|cannot find the (file|path)/i.test(message)) return 'This file or folder no longer exists. It may have been moved or renamed outside Longview. Choose Refresh in Files to update the list.';
+  if (/os error (5|13)\b|Permission denied|Access is denied/i.test(message)) return 'Longview does not have permission to use this file or folder. Check its permissions, then try again.';
+  if (/os error 32\b|being used by another process/i.test(message)) return 'Another program is using this file. Close it there, then try again.';
+  return message;
+}
+function notice(message: unknown) { el('notice').hidden = false; el('notice').querySelector('span')!.textContent = humanError(String(message)); }
 function clearNotice() { el('notice').hidden = true; }
 function updateStatus() {
   el<HTMLButtonElement>('save').disabled = !path || !dirty() || saving;
+  el('save').hidden = !path || !dirty() && !saving;
+  el('breadcrumbs').classList.toggle('dirty', !!path && dirty());
   el('status').textContent = saving ? 'Saving…' : path ? dirty() ? 'Unsaved changes' : 'Saved to disk' : 'Ready when you are.';
   el('words').textContent = path ? `${text.trim().split(/\s+/).filter(Boolean).length} words` : '';
-  el('filename').textContent = path ? `${path.split('/').pop()}${dirty() ? ' •' : ''}` : folder ? 'Choose a note' : 'No folder open';
-  el<HTMLButtonElement>('filename').disabled = !path;
   document.title = `${path ? path.split('/').pop() + (dirty() ? ' •' : '') + ' — ' : ''}Longview`;
   el<HTMLButtonElement>('edit').disabled = !path;
   el<HTMLButtonElement>('read').disabled = !path;
@@ -102,16 +126,15 @@ async function applyOpened(opened: Opened) {
   el<HTMLInputElement>('filter').value = '';
   activeTag = ''; document.querySelector('.workspace')!.classList.remove('tag-filtering');
   document.querySelector('.workspace')!.classList.toggle('folder-mode', folderMode);
-  el('workspace-name').textContent = folder.name; el('tree-heading').textContent = folder.name.toUpperCase();
-  el<HTMLButtonElement>('workspace-name').disabled = el<HTMLButtonElement>('tree-heading').disabled = false;
+  el('tree-heading').textContent = folder.name.toUpperCase();
+  el<HTMLButtonElement>('tree-heading').disabled = false;
   renderBreadcrumbs();
   renderTree(); updateStatus(); await renderNote();
   togglePane('files-pane', 'files', folderMode);
   const next = opened.file ?? folder.entries.find(e => e.kind === 'note')?.path;
   if (next) await loadNote(next, '', false);
   else {
-    el('empty').hidden = false; el('empty').querySelector('h1')!.textContent = 'A little room to grow.';
-    el('empty').querySelector('p')!.textContent = 'This folder has no Markdown files. Add a .md file, then Refresh.';
+    showEmpty('A little room to grow.', 'This folder has no Markdown files yet.', 'new');
   }
 }
 async function chooseTarget(kind: 'file' | 'folder') {
@@ -167,9 +190,9 @@ function jumpToHeading(hash: string) {
 function showInExplorer(location: string) {
   void invoke('show_in_explorer', { path: location }).catch(notice);
 }
-function pathButton(label: string, location: string, compact = false) {
-  const button = document.createElement('button'); button.className = compact ? 'explorer-action' : 'path-link';
-  button.textContent = compact ? '↗' : label;
+function pathButton(label: string, location: string) {
+  const button = document.createElement('button'); button.className = 'path-link';
+  button.textContent = label;
   button.title = `Show ${label} in file explorer`;
   button.setAttribute('aria-label', button.title);
   button.onclick = event => { event.preventDefault(); event.stopPropagation(); showInExplorer(location); };
@@ -215,16 +238,15 @@ function referenceHref(value: string, source: string): string | null {
 function makeFile(entry: Entry) {
   const row = document.createElement('div'); row.className = 'file-row';
   const button = document.createElement('button'); button.className = `file ${entry.path === path ? 'active' : ''}`;
-  const icon = document.createElement('span'); icon.textContent = entry.kind === 'image' ? '▧' : '▤'; icon.setAttribute('aria-hidden', 'true');
   const label = document.createElement('span'); label.textContent = entry.name;
-  button.append(icon, label); button.title = entry.path;
+  button.append(icon(entry.kind === 'image' ? 'image' : entry.kind === 'note' ? 'note' : 'file'), label); button.title = entry.path;
   if (entry.path === path) button.setAttribute('aria-current', 'page');
   button.onclick = () => { setTreeSelection(entry); if (entry.kind === 'note') navigate(entry.path); else if (entry.kind === 'image') void inspectImage(entry.path, entry.name); else showInExplorer(entry.path); };
   button.oncontextmenu = event => { event.preventDefault(); setTreeSelection(entry); openFileMenu(entry, button, event.clientX, event.clientY); };
   button.onkeydown = event => {
     if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') { event.preventDefault(); setTreeSelection(entry); openFileMenu(entry, button); }
   };
-  row.append(button, pathButton(entry.name, entry.path, true));
+  row.append(button);
   return row;
 }
 function setTreeSelection(entry: Entry | null, summary?: HTMLElement) {
@@ -281,7 +303,7 @@ function renderTree() {
       const details = document.createElement('details'); details.open = q !== '' || !!activeTag || !closedFolders.has(entry.path);
       const summary = document.createElement('summary');
       const label = document.createElement('span'); label.textContent = entry.name;
-      summary.append(label, pathButton(entry.name, entry.path, true)); details.append(summary);
+      summary.append(icon('chevron'), label); details.append(summary);
       if (treeSelection?.path === entry.path) summary.classList.add('selected');
       summary.onclick = () => setTreeSelection(entry, summary);
       summary.oncontextmenu = event => { event.preventDefault(); setTreeSelection(entry, summary); openFileMenu(entry, summary, event.clientX, event.clientY); };
@@ -295,9 +317,18 @@ function renderTree() {
   branch('', tree);
   if (!tree.childElementCount) tree.textContent = q || activeTag ? 'No matching files. Clear the tag or text filter to see more.' : 'No files in this folder.';
   const total = folder.entries.filter(e => e.kind === 'note').length, shown = leaves.filter(e => e.kind === 'note').length;
-  el('file-count').textContent = q || activeTag ? `${shown} of ${total} notes` : `${total} notes`;
+  const noun = total === 1 ? 'note' : 'notes';
+  el('file-count').textContent = q || activeTag ? `${shown} of ${total} ${noun}` : `${total} ${noun}`;
 }
 
+function markdownContent(body: string): string {
+  // Keep local file links inert until our click handler sends them to the explorer.
+  return DOMPurify.sanitize(marked.parse(body, { async: false }), {
+    FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input', 'button', 'textarea', 'video', 'audio'],
+    FORBID_ATTR: ['style', 'id', 'name', 'srcset', 'target'],
+    ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|file):|[a-z]:[\\/]|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+  });
+}
 async function renderNote() {
   const preview = el('preview');
   if (!path) { preview.hidden = true; el('editor').hidden = true; return; }
@@ -309,12 +340,7 @@ async function renderNote() {
   if(entry && (JSON.stringify(entry.tags) !== JSON.stringify(parsed.metadata.tags) || entry.title !== title)) {
     entry.tags = parsed.metadata.tags; entry.title = title; renderTree();
   }
-  // Keep local file links inert until our click handler sends them to the explorer.
-  preview.innerHTML = DOMPurify.sanitize(marked.parse(parsed.body, { async: false }), {
-    FORBID_TAGS: ['style', 'script', 'iframe', 'form', 'input', 'button', 'textarea', 'video', 'audio'],
-    FORBID_ATTR: ['style', 'id', 'name', 'srcset', 'target'],
-    ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|file):|[a-z]:[\\/]|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
-  });
+  preview.innerHTML = markdownContent(parsed.body);
   for (const code of preview.querySelectorAll('code')) {
     if (code.closest('pre, a')) continue;
     const label = code.textContent || '', href = referenceHref(label, activePath);
@@ -424,13 +450,17 @@ function renderDetails(links: HTMLAnchorElement[], images: HTMLImageElement[], m
   if(metadata.error) section('FRONTMATTER ERROR', [metadata.error]);
   const linkSection = (label: string, items: {label: string; href: string}[]) => {
     if (!items.length) { section(label, []); return; }
-    heading(label);
+    heading(`${label} · ${items.length}`);
     for (const item of items) {
       const p = document.createElement('p'); p.append(detailLink(item.label, item.href, source)); box.append(p);
     }
   };
-  linkSection(`IMAGES · ${images.length}`, images.map(img => ({label: `${img.alt || 'No description'}\n${img.getAttribute('src') || ''}`, href: img.getAttribute('src') || ''})));
-  linkSection(`LINKS · ${links.length}`, links.map(a => ({label: `${a.textContent}\n${a.getAttribute('href')}`, href: a.getAttribute('href')!})));
+  const readable = (href: string) => { try { return decodeURI(href); } catch { return href; } };
+  linkSection('IMAGES', images.map(img => {
+    const src = img.getAttribute('src') || '';
+    return {label: `${img.alt || 'No description'}\n${readable(img.getAttribute('data-embed') ?? src)}`, href: src};
+  }));
+  linkSection('LINKS', links.map(a => ({label: `${a.textContent}\n${readable(a.getAttribute('href')!)}`, href: a.getAttribute('href')!})));
   const hint = document.createElement('p'); hint.textContent = 'Use Edit to change image descriptions and link destinations.'; hint.className = 'detail-hint'; box.append(hint);
 }
 async function inspectImage(imagePath: string, description: string) {
@@ -464,7 +494,7 @@ function cancelSearch() {
 function scheduleSearch() {
   cancelSearch(); el('search-results').replaceChildren();
   const query = el<HTMLInputElement>('search-input').value.trim();
-  el('search-status').textContent = !folder ? 'Open a folder to search your notes.' : !query ? 'Type a word or phrase to search this vault.' : 'Searching…';
+  el('search-status').textContent = !folder ? 'Open a folder to search your notes.' : !query ? 'Type a word or phrase to search this folder.' : 'Searching…';
   if (!folder || !query) return;
   el('search-results').setAttribute('aria-busy', 'true');
   searchTimer = setTimeout(() => { void searchNotes(); }, 180);
@@ -530,7 +560,7 @@ function closeFileMenu() { el('file-context').hidden = true; contextEntry = null
 function openFileMenu(entry: Entry, anchor: HTMLElement, x = 0, y = 0) {
   if(busy || saving) return;
   contextEntry = entry; const menu = el('file-context'), bounds = anchor.getBoundingClientRect();
-  el('delete-file').hidden = entry.kind === 'file';
+  el('delete-file').hidden = el('rename-file').hidden = entry.kind === 'file';
   menu.hidden = false;
   menu.style.left = `${Math.max(8,Math.min(x || bounds.left,window.innerWidth - menu.offsetWidth - 8))}px`;
   menu.style.top = `${Math.max(8,Math.min(y || bounds.bottom,window.innerHeight - menu.offsetHeight - 8))}px`;
@@ -538,21 +568,52 @@ function openFileMenu(entry: Entry, anchor: HTMLElement, x = 0, y = 0) {
 }
 function requestDelete() {
   const entry = contextEntry; closeFileMenu(); if(!entry || entry.kind === 'file' || busy || saving) return;
+  deletingEntry = entry;
+  let description: string;
   if (entry.kind === 'folder') {
-    // Folders get a warning; files are moved to Trash immediately.
-    deletingEntry = entry;
     const inside = folder ? folder.entries.filter(e => e.path.startsWith(entry.path + '/')).length : 0;
     el('delete-title').textContent = `Move folder to ${trashName}?`;
-    el('delete-description').textContent = `${entry.path}\n\nEverything inside this folder (${inside} ${inside === 1 ? 'item' : 'items'}) will be moved to the ${trashName}. You can restore it from the ${trashName}.`;
-    el('confirm-delete').textContent = `Move to ${trashName}`;
-    el<HTMLDialogElement>('delete-dialog').showModal(); el('cancel-delete').focus();
-  } else if (entry.path === path && dirty()) {
-    afterLeave = async () => { await deleteEntry(entry); };
-    el('unsaved-description').textContent = `${entry.path.split('/').pop()} has unsaved changes.`;
-    el<HTMLDialogElement>('unsaved').showModal();
+    description = `${entry.path}\n\nEverything inside this folder (${inside} ${inside === 1 ? 'item' : 'items'}) will be moved to the ${trashName}. You can restore it from the ${trashName}.`;
   } else {
-    void deleteEntry(entry);
+    el('delete-title').textContent = `Move ${entry.kind === 'image' ? 'image' : 'note'} to ${trashName}?`;
+    description = `${entry.path}\n\nYou can restore it from the ${trashName}.`;
   }
+  if (isWithin(path, entry) && dirty()) description += `\nUnsaved changes in ${path} will be discarded.`;
+  el('delete-description').textContent = `${description}\n\nChecking links…`;
+  el<HTMLButtonElement>('confirm-delete').disabled = true;
+  el('confirm-delete').textContent = `Move to ${trashName}`;
+  el<HTMLDialogElement>('delete-dialog').showModal(); el('cancel-delete').focus();
+  void describeInboundLinks(entry, description);
+}
+/** Check each surviving note once, including the current unsaved draft. */
+async function describeInboundLinks(entry: Entry, description: string) {
+  const entries = folder?.entries || [], sources: string[] = [];
+  let skipped = 0;
+  for (const source of entries.filter(item => item.kind === 'note' && !isWithin(item.path, entry))) {
+    if (deletingEntry !== entry || !el<HTMLDialogElement>('delete-dialog').open) return;
+    try {
+      const contents = source.path === path ? text : await invoke<string>('read_note', { path: source.path, remember: false });
+      const parsed = await invoke<ParsedNote>('parse_note', { text: contents });
+      const rendered = document.createElement('template'); rendered.innerHTML = markdownContent(parsed.body);
+      const hrefs = [...rendered.content.querySelectorAll('a[href], img[src]')].map(node => node.getAttribute(node.tagName === 'A' ? 'href' : 'src')!);
+      for (const code of rendered.content.querySelectorAll('code')) {
+        if (code.closest('pre, a')) continue;
+        const href = referenceHref(code.textContent || '', source.path);
+        if (href !== null) hrefs.push(href);
+      }
+      for (const [key, value] of Object.entries(parsed.metadata.properties)) {
+        if (key === 'tags') continue;
+        const href = referenceHref(typeof value === 'string' ? value : JSON.stringify(value), source.path);
+        if (href !== null) hrefs.push(href);
+      }
+      if (referencesEntry(source.path, parsed.body, entry, entries, hrefs)) sources.push(source.path);
+    } catch { skipped++; }
+  }
+  if (deletingEntry !== entry || !el<HTMLDialogElement>('delete-dialog').open) return;
+  el('delete-description').textContent = description
+    + (sources.length ? `\n\nLinks will break in ${sources.length} ${sources.length === 1 ? 'note' : 'notes'}: ${sources.join(', ')}.` : '')
+    + (skipped ? `\n\nCould not check links in ${skipped} ${skipped === 1 ? 'note' : 'notes'}.` : '');
+  el<HTMLButtonElement>('confirm-delete').disabled = false;
 }
 async function deleteEntry(entry: Entry) {
   if(!entry || busy || saving) return;
@@ -568,8 +629,7 @@ async function deleteEntry(entry: Entry) {
       clearTimeout(editTimer);
       path = ''; text = original = ''; editor.setState(noteState(''));
       el('preview').replaceChildren(); el('details-content').replaceChildren(); el('preview').hidden = el('editor').hidden = true;
-      el('empty').hidden = false; el('empty').querySelector('h1')!.textContent = `${entry.kind === 'folder' ? 'Folder' : 'File'} moved to ` + trashName + '.';
-      el('empty').querySelector('p')!.textContent = 'Choose another note from Files.';
+      showEmpty(`${entry.kind === 'folder' ? 'Folder' : 'Note'} moved to ${trashName}.`, 'Choose another note from Files.', 'files');
       renderBreadcrumbs();
       togglePane('files-pane','files',true); updateStatus();
     }
@@ -588,20 +648,63 @@ function currentTargetFolder(): string {
 function openNewDialog(kind: 'file' | 'folder') {
   if (!native) { notice('Run npm run tauri dev to create items in the desktop app.'); return; }
   if (!folder) { notice('Open a folder first.'); return; }
-  newKind = kind;
+  newKind = kind; renaming = null;
   const target = currentTargetFolder();
-  el('new-title').textContent = kind === 'file' ? 'New file' : 'New folder';
+  el('new-title').textContent = kind === 'file' ? 'New note' : 'New folder';
   el('new-description').textContent = target ? `Inside “${target.split('/').pop()}” — ${target}` : `At the root of ${folder.name}`;
   el<HTMLInputElement>('new-name').value = '';
+  el<HTMLInputElement>('new-name').placeholder = kind === 'file' ? 'Name (.md is added for you)' : 'Name…';
+  el('confirm-new').textContent = 'Create';
   el('new-error').textContent = '';
   el<HTMLDialogElement>('new-dialog').showModal();
   el<HTMLInputElement>('new-name').focus();
+}
+function requestRename() {
+  const entry = contextEntry; closeFileMenu(); if (!entry || entry.kind === 'file' || busy || saving) return;
+  renaming = entry;
+  el('new-title').textContent = `Rename ${entry.kind === 'folder' ? 'folder' : entry.kind === 'image' ? 'image' : 'note'}`;
+  el('new-description').textContent = `${entry.path}\nLinks to it in other notes are not updated.`;
+  const input = el<HTMLInputElement>('new-name'); input.value = entry.name; input.placeholder = 'Name…';
+  el('confirm-new').textContent = 'Rename';
+  el('new-error').textContent = '';
+  el<HTMLDialogElement>('new-dialog').showModal();
+  // Select the name without its extension, as file managers do.
+  const dot = entry.kind === 'folder' ? -1 : entry.name.lastIndexOf('.');
+  input.focus(); input.setSelectionRange(0, dot > 0 ? dot : entry.name.length);
+}
+/** Move every piece of state keyed by a path from one prefix to another after a rename. */
+function movePaths(from: string, to: string) {
+  const moved = (key: string) => key === from ? to : key.startsWith(from + '/') ? to + key.slice(from.length) : null;
+  for (const [key, state] of [...editorStates]) { const next = moved(key); if (next) { editorStates.delete(key); editorStates.set(next, state); } }
+  for (const key of [...closedFolders]) { const next = moved(key); if (next) { closedFolders.delete(key); closedFolders.add(next); } }
+  treeSelection = null;
+  const current = moved(path); if (current) path = current;
+}
+async function confirmRename(entry: Entry, raw: string, fail: (message: string) => void) {
+  let name = raw;
+  const extension = entry.kind === 'folder' ? '' : entry.name.match(/\.[^.]+$/)?.[0] ?? '';
+  if (extension && !/\.[^./\\]+$/.test(name)) name += extension;
+  if (name === entry.name) { el<HTMLDialogElement>('new-dialog').close(); return; }
+  if (busy || saving) return;
+  busy = true;
+  try {
+    const next = await invoke<string>('rename_entry', { path: entry.path, name });
+    el<HTMLDialogElement>('new-dialog').close(); renaming = null;
+    movePaths(entry.path, next);
+    folder = await invoke<Folder>('list_files');
+    renderTree(); renderBreadcrumbs(); updateStatus();
+    await renderNote();
+    el('status').textContent = `Renamed ${entry.name} to ${name}`;
+    clearNotice();
+  } catch (e) { fail(humanError(String(e))); }
+  finally { busy = false; }
 }
 async function confirmNew() {
   const raw = el<HTMLInputElement>('new-name').value.trim();
   const fail = (message: string) => { el('new-error').textContent = message; };
   if (!raw) { fail('Type a name.'); return; }
   if (/[/\\]/.test(raw) || raw === '.' || raw === '..' || raw.startsWith('.')) { fail('The name cannot contain slashes or start with a dot.'); return; }
+  if (renaming) { await confirmRename(renaming, raw, fail); return; }
   let name = raw;
   if (newKind === 'file') {
     if (/\.[^./\\]+$/.test(name) && !/\.(md|markdown)$/i.test(name)) { fail('Only Markdown files (.md or .markdown) can be created.'); return; }
@@ -629,16 +732,66 @@ async function confirmNew() {
   finally { busy = false; }
 }
 
-el('open-folder').onclick = el('empty-open').onclick = () => { void chooseTarget('folder'); };
+let emptyAction: 'open' | 'files' | 'new' = 'open';
+/** Show the empty state with the one action that makes sense for it. */
+function showEmpty(heading: string, message: string, action: typeof emptyAction) {
+  emptyAction = action; el('empty').hidden = false;
+  el('empty').querySelector('h1')!.textContent = heading;
+  el('empty').querySelector('p')!.textContent = message;
+  el('empty-open').textContent = action === 'files' ? 'Show files' : action === 'new' ? 'New note' : 'Open a folder';
+}
+el('empty-open').onclick = () => {
+  if (emptyAction === 'files') focusFileFilter(); else if (emptyAction === 'new') openNewDialog('file'); else void chooseTarget('folder');
+};
+el('open-folder').onclick = () => { void chooseTarget('folder'); };
 el('open-file').onclick = () => { void chooseTarget('file'); };
-el('workspace-name').onclick = el('tree-heading').onclick = () => { if (folder) showInExplorer(''); };
-el('filename').onclick = () => { if (path) showInExplorer(path); };
+el('tree-heading').onclick = () => { if (folder) showInExplorer(''); };
 el('files').onclick = () => { togglePane('files-pane','files'); if(!el('files-pane').hidden)el('filter').focus(); };
+// Overlay panes close when the dimmed document behind them is clicked.
+document.querySelector('.document')!.addEventListener('pointerdown', event => {
+  if (event.target !== event.currentTarget) return;
+  const workspace = document.querySelector('.workspace')!;
+  if (!el('files-pane').hidden && !workspace.matches('.folder-mode, .tag-filtering')) togglePane('files-pane', 'files', false);
+  if (!el('details-pane').hidden && window.matchMedia('(max-width: 900px)').matches) togglePane('details-pane', 'details', false);
+});
 el('close-files').onclick = () => { togglePane('files-pane','files',false); el('files').focus(); };
 el('details').onclick = () => togglePane('details-pane','details');
 el('close-details').onclick = () => { togglePane('details-pane','details',false); el('details').focus(); };
 el('read').onclick = () => setMode(false); el('edit').onclick = () => setMode(true);
 el('save').onclick = () => { void save(); }; el('filter').oninput = renderTree;
+/** Rows a keyboard user can reach in the tree: folder summaries and files not hidden inside a closed folder. */
+function treeRows() {
+  return [...el('tree').querySelectorAll<HTMLElement>('summary, button.file')].filter(row => {
+    // A folder's own summary stays visible when it is closed; only its ancestors matter.
+    let folder = (row.tagName === 'SUMMARY' ? row.parentElement!.parentElement : row)?.closest('details');
+    for (; folder; folder = folder.parentElement?.closest('details')) if (!folder.open) return false;
+    return true;
+  });
+}
+el('filter').addEventListener('keydown', event => {
+  if (event.key === 'ArrowDown') { event.preventDefault(); treeRows()[0]?.focus(); }
+  else if (event.key === 'Enter') {
+    event.preventDefault();
+    const first = el('tree').querySelector<HTMLButtonElement>('button.file');
+    first?.click();
+  }
+});
+el('tree').addEventListener('keydown', event => {
+  const row = event.target as HTMLElement;
+  if (!row.matches('summary, button.file')) return;
+  const rows = treeRows(), index = rows.indexOf(row), details = row.tagName === 'SUMMARY' ? row.parentElement as HTMLDetailsElement : null;
+  let next: HTMLElement | undefined;
+  if (event.key === 'ArrowDown') next = rows[index + 1];
+  else if (event.key === 'ArrowUp') next = index > 0 ? rows[index - 1] : el('filter');
+  else if (event.key === 'Home') next = rows[0];
+  else if (event.key === 'End') next = rows[rows.length - 1];
+  else if (event.key === 'ArrowRight' && details && !details.open) { details.open = true; }
+  else if (event.key === 'ArrowRight' && details) next = rows[index + 1];
+  else if (event.key === 'ArrowLeft' && details?.open) { details.open = false; }
+  else if (event.key === 'ArrowLeft') next = (details ?? row).parentElement?.closest('details')?.querySelector(':scope > summary') ?? undefined;
+  else return;
+  event.preventDefault(); next?.focus();
+});
 el('search').onclick = openSearch; el('search-input').oninput = scheduleSearch;
 el('close-search').onclick = () => { cancelSearch(); el<HTMLDialogElement>('search-dialog').close(); };
 el<HTMLDialogElement>('search-dialog').oncancel = cancelSearch;
@@ -646,6 +799,7 @@ el('close-image').onclick = () => el<HTMLDialogElement>('image-dialog').close();
 el('dismiss-notice').onclick = clearNotice;
 el('delete-file').onclick = requestDelete;
 el('show-file').onclick = () => { const entry = contextEntry; closeFileMenu(); if (entry) showInExplorer(entry.path); };
+el('rename-file').onclick = requestRename;
 el('confirm-delete').onclick = () => { if (deletingEntry) void deleteEntry(deletingEntry); };
 el('new-file').onclick = () => openNewDialog('file');
 el('new-folder').onclick = () => openNewDialog('folder');
@@ -675,6 +829,10 @@ document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
     e.preventDefault(); if (!document.querySelector('dialog[open]')) openSearch(); return;
   }
+  if (e.key === 'F1' || (e.ctrlKey || e.metaKey) && e.key === '/') { e.preventDefault(); openShortcuts(); return; }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'e') {
+    e.preventDefault(); if (path && !document.querySelector('dialog[open]')) setMode(!editMode); return;
+  }
   if ((e.ctrlKey || e.metaKey) && ['s','o','k'].includes(e.key.toLowerCase())) {
     e.preventDefault(); if(document.querySelector('dialog[open]'))return;
     if(e.key.toLowerCase()==='s')void save(); else if(e.key.toLowerCase()==='o')void chooseTarget(e.shiftKey ? 'folder' : 'file'); else focusFileFilter();
@@ -682,10 +840,35 @@ document.addEventListener('keydown', e => {
   if(e.key==='Escape' && !document.querySelector('dialog[open]')) { togglePane('files-pane','files',false); togglePane('details-pane','details',false); }
 });
 const shortcutModifier = /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl';
-el('search').title = `Search vault (${shortcutModifier}+Shift+F)`;
+el('search').title = `Search notes (${shortcutModifier}+Shift+F)`;
 el('search').querySelector('kbd')!.textContent = `${shortcutModifier} Shift F`;
 el('files').title = `Filter files (${shortcutModifier}+K)`;
-el('filter').title = `Filter filenames, titles, and tags (${shortcutModifier}+K)`;
+el('filter').title = `Filter filenames, titles, and tags (${shortcutModifier}+K). Enter opens the first note.`;
+el('read').title = el('edit').title = `Switch Read and Edit (${shortcutModifier}+E)`;
+el('open-file').title = `Open file (${shortcutModifier}+O)`;
+el('open-folder').title = `Open folder (${shortcutModifier}+Shift+O)`;
+el('save').title = `Save (${shortcutModifier}+S)`;
+const shortcuts: [string[], string][] = [
+  [[shortcutModifier, 'O'], 'Open a file'],
+  [[shortcutModifier, 'Shift', 'O'], 'Open a folder'],
+  [[shortcutModifier, 'S'], 'Save the note'],
+  [[shortcutModifier, 'E'], 'Switch between Read and Edit'],
+  [[shortcutModifier, 'K'], 'Filter files; Enter opens the first match'],
+  [[shortcutModifier, 'Shift', 'F'], 'Search note contents'],
+  [['↑', '↓'], 'Move through the file tree'],
+  [['→', '←'], 'Open or close a folder in the tree'],
+  [['Shift', 'F10'], 'File actions for the selected row'],
+  [['Esc'], 'Close panes and dialogs'],
+  [['F1'], 'Show these shortcuts'],
+];
+el('shortcuts-list').replaceChildren(...shortcuts.flatMap(([keys, action]) => {
+  const term = document.createElement('dt'); term.append(...keys.map(key => { const k = document.createElement('kbd'); k.textContent = key; return k; }));
+  const description = document.createElement('dd'); description.textContent = action;
+  return [term, description];
+}));
+function openShortcuts() { if (!document.querySelector('dialog[open]')) { el<HTMLDialogElement>('shortcuts-dialog').showModal(); el('close-shortcuts').focus(); } }
+el('shortcuts').onclick = openShortcuts;
+el('close-shortcuts').onclick = () => el<HTMLDialogElement>('shortcuts-dialog').close();
 if(native) {
   void getCurrentWindow().onCloseRequested(async e => {
     if(dirty() || saving || busy) { e.preventDefault(); if(!saving && !busy) await mayLeave(async () => { await getCurrentWindow().destroy(); }); }

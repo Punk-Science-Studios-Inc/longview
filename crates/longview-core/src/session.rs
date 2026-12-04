@@ -143,6 +143,29 @@ impl Session {
         }))
     }
 
+    /// Rename an item and keep the remembered note pointing at it, or at its new folder.
+    pub fn rename_entry(&self, relative: &str, new_name: &str) -> Result<String, String> {
+        let workspace = self.workspace()?;
+        let from = workspace.managed_entry(relative, "renamed")?;
+        let target = workspace.rename_entry(relative, new_name)?;
+        if let Ok(Config {
+            last_opened: Some(OpenTarget::File(file)),
+        }) = self.load_config()
+        {
+            if let Ok(rest) = file.strip_prefix(&from) {
+                let base =
+                    fs::canonicalize(workspace.root.join(&target)).map_err(|e| e.to_string())?;
+                let moved = if rest.as_os_str().is_empty() {
+                    base
+                } else {
+                    base.join(rest)
+                };
+                self.remember(OpenTarget::File(moved))?;
+            }
+        }
+        Ok(target)
+    }
+
     fn load_config(&self) -> Result<Config, String> {
         match fs::read(&self.config_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -352,6 +375,33 @@ mod tests {
             })
             .unwrap();
         assert!(session.startup(&[]).unwrap().unwrap().file.is_none());
+    }
+
+    #[test]
+    fn renaming_the_remembered_note_or_its_folder_keeps_it_restorable() {
+        let (home, folder, note) = sample();
+        fs::create_dir(folder.join("Journal")).unwrap();
+        fs::write(folder.join("Journal/entry.md"), "# Entry").unwrap();
+        let mut session = Session::for_home(home.path());
+        session.open_path(&note).unwrap();
+        assert_eq!(
+            session
+                .rename_entry("Café walk.md", "Shore walk.md")
+                .unwrap(),
+            "Shore walk.md"
+        );
+        assert_eq!(
+            session.startup(&[]).unwrap().unwrap().file.as_deref(),
+            Some("Shore walk.md")
+        );
+        let mut session = Session::for_home(home.path());
+        session.open_path(&folder).unwrap();
+        session.read_note("Journal/entry.md", true).unwrap();
+        session.rename_entry("Journal", "Diary").unwrap();
+        assert_eq!(
+            session.startup(&[]).unwrap().unwrap().file.as_deref(),
+            Some("entry.md")
+        );
     }
 
     #[test]

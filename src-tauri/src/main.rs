@@ -99,6 +99,11 @@ async fn delete_entry(path: String, state: State<'_, AppState>) -> Result<Option
 }
 
 #[tauri::command]
+fn rename_entry(path: String, name: String, state: State<'_, AppState>) -> Result<String, String> {
+    with_session(&state, |session| session.rename_entry(&path, &name))
+}
+
+#[tauri::command]
 fn create_folder(path: String, state: State<'_, AppState>) -> Result<(), String> {
     with_workspace(&state, |w| w.create_folder(&path))
 }
@@ -179,6 +184,7 @@ fn main() {
             search_notes,
             parse_note,
             delete_entry,
+            rename_entry,
             create_folder,
             create_file,
             read_note,
