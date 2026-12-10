@@ -28,13 +28,22 @@ let folderMode = false;
 let activeTag = '';
 let contextEntry: Entry | null = null, deletingEntry: Entry | null = null;
 let treeSelection: Entry | null = null;
-let newKind: 'file' | 'folder' = 'file';
 let renaming: Entry | null = null;
 const trashName = navigator.platform.startsWith('Win') ? 'Recycle Bin' : 'Trash';
 let busy = false, saving = false, generation = 0, editTimer: ReturnType<typeof setTimeout>;
 let searchVersion = 0, searchRunning = false, searchTimer: ReturnType<typeof setTimeout>;
 const editorStates = new Map<string, EditorState>();
 const closedFolders = new Set<string>();
+/** Image data for the open note, so re-renders while typing skip the disk. Cleared on note load and file changes. */
+const imageData = new Map<string, Promise<string>>();
+function readImage(imagePath: string): Promise<string> {
+  let data = imageData.get(imagePath);
+  if (!data) {
+    data = invoke<string>('read_image', { path: imagePath });
+    imageData.set(imagePath, data); data.catch(() => imageData.delete(imagePath));
+  }
+  return data;
+}
 let afterLeave: (() => Promise<void>) | null = null;
 const dirty = () => text !== original;
 const native = isTauri();
@@ -150,7 +159,7 @@ async function chooseTarget(kind: 'file' | 'folder') {
   });
 }
 async function loadNote(next: string, hash = '', remember = true) {
-  const token = ++generation;
+  const token = ++generation; imageData.clear();
   try {
     const contents = await invoke<string>('read_note', { path: next, remember });
     if (token !== generation) return;
@@ -302,7 +311,7 @@ function renderTree() {
     entries.sort((a,b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') || a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (entry.kind !== 'folder') { container.append(makeFile(entry)); continue; }
-      const details = document.createElement('details'); details.open = q !== '' || !!activeTag || !closedFolders.has(entry.path);
+      const details = document.createElement('details'); details.dataset.path = entry.path; details.open = q !== '' || !!activeTag || !closedFolders.has(entry.path);
       const summary = document.createElement('summary');
       const label = document.createElement('span'); label.textContent = entry.name;
       summary.append(icon('chevron'), label); details.append(summary);
@@ -389,7 +398,7 @@ async function renderNote() {
     image.removeAttribute('src');
     if (!target) { markImageMissing(image, src, 'unsupported path'); return; }
     try {
-      const data = await invoke<string>('read_image', { path: target.path });
+      const data = await readImage(target.path);
       if (path !== activePath || text !== activeText || !image.isConnected) return;
       image.src = data;
       if (image.closest('a[href]')) return;
@@ -468,7 +477,7 @@ function renderDetails(links: HTMLAnchorElement[], images: HTMLImageElement[], m
 }
 async function inspectImage(imagePath: string, description: string) {
   try {
-    const data = await invoke<string>('read_image', { path: imagePath });
+    const data = await readImage(imagePath);
     el<HTMLImageElement>('large-image').src = data; el<HTMLImageElement>('large-image').alt = description;
     el('image-title').textContent = imagePath.split('/').pop()!; el('image-path').replaceChildren(pathButton(imagePath, imagePath));
     el<HTMLDialogElement>('image-dialog').showModal();
@@ -624,7 +633,7 @@ async function deleteEntry(entry: Entry) {
   busy = true; el<HTMLButtonElement>('confirm-delete').disabled = true;
   try {
     const warning = await invoke<string | null>('delete_entry', {path: entry.path});
-    generation++;
+    generation++; imageData.clear();
     if(folder) folder.entries = folder.entries.filter(item => item.path !== entry.path && !item.path.startsWith(entry.path + '/'));
     for (const key of [...editorStates.keys()]) if (key === entry.path || key.startsWith(entry.path + '/')) editorStates.delete(key);
     for (const closed of [...closedFolders]) if (closed === entry.path || closed.startsWith(entry.path + '/')) closedFolders.delete(closed);
@@ -649,19 +658,81 @@ function currentTargetFolder(): string {
   if (path) return path.split('/').slice(0, -1).join('/');
   return '';
 }
-function openNewDialog(kind: 'file' | 'folder') {
+function nameProblem(raw: string): string | null {
+  return /[/\\]/.test(raw) || raw.startsWith('.') ? 'The name cannot contain slashes or start with a dot.' : null;
+}
+/** Name a new note or folder in place in the tree, as VS Code does: Enter creates, Escape cancels. */
+function startNew(kind: 'file' | 'folder') {
   if (!native) { notice('Run npm run tauri dev to create items in the desktop app.'); return; }
   if (!folder) { notice('Open a folder first.'); return; }
-  newKind = kind; renaming = null;
-  const target = currentTargetFolder();
-  el('new-title').textContent = kind === 'file' ? 'New note' : 'New folder';
-  el('new-description').textContent = target ? `Inside “${target.split('/').pop()}” — ${target}` : `At the root of ${folder.name}`;
-  el<HTMLInputElement>('new-name').value = '';
-  el<HTMLInputElement>('new-name').placeholder = kind === 'file' ? 'Name (.md is added for you)' : 'Name…';
-  el('confirm-new').textContent = 'Create';
-  el('new-error').textContent = '';
-  el<HTMLDialogElement>('new-dialog').showModal();
-  el<HTMLInputElement>('new-name').focus();
+  if (busy || saving) return;
+  const open = el('tree').querySelector<HTMLInputElement>('.new-entry input'); if (open) { open.focus(); return; }
+  const target = currentTargetFolder(), root = folder, returnFocus = document.activeElement as HTMLElement | null;
+  // Filters could hide the target folder and the new item, so show the whole tree.
+  el<HTMLInputElement>('filter').value = '';
+  activeTag = ''; document.querySelector('.workspace')!.classList.remove('tag-filtering');
+  const parts = target ? target.split('/') : [];
+  parts.forEach((_, i) => closedFolders.delete(parts.slice(0, i + 1).join('/')));
+  togglePane('files-pane', 'files', true); renderTree();
+
+  const container = target ? el('tree').querySelector<HTMLElement>(`details[data-path="${CSS.escape(target)}"]`) : el('tree');
+  if (!container) return;
+  if (!target && !container.childElementCount) container.replaceChildren(); // drop the "No files" message
+  const row = document.createElement('div'); row.className = 'new-entry';
+  const input = document.createElement('input');
+  input.setAttribute('aria-label', kind === 'file' ? 'New note name' : 'New folder name');
+  input.placeholder = kind === 'file' ? 'Note name' : 'Folder name';
+  input.autocomplete = 'off'; input.spellcheck = false; input.maxLength = 120;
+  const error = document.createElement('small'); error.className = 'new-entry-error'; error.setAttribute('role', 'alert');
+  const field = document.createElement('div'); field.className = 'new-entry-field';
+  field.append(icon(kind === 'file' ? 'note' : 'chevron'), input);
+  row.append(field, error);
+  // New folders lead their folder; new notes go first after the subfolders, where they will sort.
+  const firstFile = kind === 'file' ? container.querySelector(':scope > .file-row') : container.querySelector(':scope > details, :scope > .file-row');
+  container.insertBefore(row, firstFile);
+  input.focus(); row.scrollIntoView({ block: 'nearest' });
+
+  const finalName = () => {
+    const raw = input.value.trim();
+    return kind === 'file' && !/\.[^./\\]+$/.test(raw) ? `${raw}.md` : raw;
+  };
+  const problem = () => {
+    const raw = input.value.trim(), name = finalName();
+    if (!raw) return null;
+    if (nameProblem(raw)) return nameProblem(raw);
+    if (kind === 'file' && !/\.(md|markdown)$/i.test(name)) return 'Only Markdown files (.md or .markdown) can be created.';
+    const rel = (target ? `${target}/${name}` : name).toLowerCase();
+    if (root.entries.some(e => e.path.toLowerCase() === rel)) return `${name} already exists here. Choose another name.`;
+    return null;
+  };
+  const show = (message: string | null) => { error.textContent = message ?? ''; input.setAttribute('aria-invalid', String(!!message)); };
+  let done = false;
+  const cancel = (restoreFocus = false) => { if (done) return; done = true; row.remove(); renderTree(); if (restoreFocus) returnFocus?.focus(); };
+  const create = async () => {
+    if (done) return;
+    if (!input.value.trim()) { cancel(); return; }
+    const message = problem(); if (message) { show(message); return; }
+    const name = finalName(), rel = target ? `${target}/${name}` : name;
+    done = true; input.readOnly = true; busy = true;
+    try {
+      await invoke(kind === 'file' ? 'create_file' : 'create_folder', { path: rel });
+      imageData.clear(); folder = await invoke<Folder>('list_files');
+      const created = folder.entries.find(e => e.path === rel) ?? null;
+      setTreeSelection(created); renderTree();
+      el('status').textContent = `Created ${name}`; clearNotice();
+      if (kind === 'folder') { el('tree').querySelector<HTMLElement>(`details[data-path="${CSS.escape(rel)}"] > summary`)?.focus(); return; }
+      busy = false;
+      await mayLeave(async () => { busy = true; try { await loadNote(rel); setMode(true); } finally { busy = false; } });
+    } catch (e) {
+      done = false; input.readOnly = false; show(humanError(String(e))); input.focus();
+    } finally { busy = false; }
+  };
+  input.oninput = () => show(problem());
+  input.onkeydown = event => {
+    if (event.key === 'Enter') { event.preventDefault(); void create(); }
+    else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel(true); }
+  };
+  input.onblur = () => { if (!input.readOnly) { if (problem()) cancel(); else void create(); } };
 }
 function requestRename() {
   const entry = contextEntry; closeFileMenu(); if (!entry || entry.kind === 'file' || busy || saving) return;
@@ -695,7 +766,7 @@ async function confirmRename(entry: Entry, raw: string, fail: (message: string) 
     const renamed = await invoke<{ path: string; warning: string | null }>('rename_entry', { path: entry.path, name });
     el<HTMLDialogElement>('new-dialog').close(); renaming = null;
     movePaths(entry.path, renamed.path);
-    folder = await invoke<Folder>('list_files');
+    imageData.clear(); folder = await invoke<Folder>('list_files');
     renderTree(); renderBreadcrumbs(); updateStatus();
     await renderNote();
     el('status').textContent = `Renamed ${entry.name} to ${name}`;
@@ -707,33 +778,8 @@ async function confirmNew() {
   const raw = el<HTMLInputElement>('new-name').value.trim();
   const fail = (message: string) => { el('new-error').textContent = message; };
   if (!raw) { fail('Type a name.'); return; }
-  if (/[/\\]/.test(raw) || raw === '.' || raw === '..' || raw.startsWith('.')) { fail('The name cannot contain slashes or start with a dot.'); return; }
-  if (renaming) { await confirmRename(renaming, raw, fail); return; }
-  let name = raw;
-  if (newKind === 'file') {
-    if (/\.[^./\\]+$/.test(name) && !/\.(md|markdown)$/i.test(name)) { fail('Only Markdown files (.md or .markdown) can be created.'); return; }
-    if (!/\.[^./\\]+$/.test(name)) name += '.md';
-  }
-  const target = currentTargetFolder();
-  const rel = target ? `${target}/${name}` : name;
-  if (busy || saving) return;
-  busy = true;
-  try {
-    await invoke(newKind === 'file' ? 'create_file' : 'create_folder', { path: rel });
-    el<HTMLDialogElement>('new-dialog').close();
-    folder = await invoke<Folder>('list_files');
-    const parts = rel.split('/'); parts.pop();
-    let acc = '';
-    for (const part of parts) { acc = acc ? `${acc}/${part}` : part; closedFolders.delete(acc); }
-    renderTree();
-    el('status').textContent = `Created ${name}`;
-    clearNotice();
-    if (newKind === 'file') {
-      busy = false;
-      await mayLeave(async () => { busy = true; try { await loadNote(rel); } finally { busy = false; } });
-    }
-  } catch (e) { fail(String(e)); }
-  finally { busy = false; }
+  const problem = nameProblem(raw); if (problem) { fail(problem); return; }
+  if (renaming) await confirmRename(renaming, raw, fail);
 }
 
 let emptyAction: 'open' | 'files' | 'new' = 'open';
@@ -745,7 +791,7 @@ function showEmpty(heading: string, message: string, action: typeof emptyAction)
   el('empty-open').textContent = action === 'files' ? 'Show files' : action === 'new' ? 'New note' : 'Open a folder';
 }
 el('empty-open').onclick = () => {
-  if (emptyAction === 'files') focusFileFilter(); else if (emptyAction === 'new') openNewDialog('file'); else void chooseTarget('folder');
+  if (emptyAction === 'files') focusFileFilter(); else if (emptyAction === 'new') startNew('file'); else void chooseTarget('folder');
 };
 el('open-folder').onclick = () => { void chooseTarget('folder'); };
 el('open-file').onclick = () => { void chooseTarget('file'); };
@@ -805,8 +851,12 @@ el('delete-file').onclick = requestDelete;
 el('show-file').onclick = () => { const entry = contextEntry; closeFileMenu(); if (entry) showInExplorer(entry.path); };
 el('rename-file').onclick = requestRename;
 el('confirm-delete').onclick = () => { if (deletingEntry) void deleteEntry(deletingEntry); };
-el('new-file').onclick = () => openNewDialog('file');
-el('new-folder').onclick = () => openNewDialog('folder');
+el('new-file').onclick = () => startNew('file');
+// Clicking empty space below the tree targets the top folder, as in VS Code.
+el('tree').addEventListener('pointerdown', event => {
+  if (event.target === event.currentTarget && folder) setTreeSelection({ path: '', name: folder.name, kind: 'folder', tags: [], title: null });
+});
+el('new-folder').onclick = () => startNew('folder');
 el('expand-all').onclick = () => { closedFolders.clear(); renderTree(); };
 el('collapse-all').onclick = () => { for (const entry of folder?.entries || []) if (entry.kind === 'folder') closedFolders.add(entry.path); renderTree(); };
 el('cancel-new').onclick = () => el<HTMLDialogElement>('new-dialog').close();
@@ -817,7 +867,7 @@ el('new-name').addEventListener('keydown', event => {
 el('cancel-delete').onclick = () => { deletingEntry = null; el<HTMLDialogElement>('delete-dialog').close(); };
 el<HTMLDialogElement>('delete-dialog').oncancel = () => { deletingEntry = null; };
 document.addEventListener('pointerdown', event => { if(!el('file-context').contains(event.target as Node)) closeFileMenu(); });
-el('refresh').onclick = async () => { if(!folder || busy) return; busy = true; try { folder = await invoke<Folder>('list_files'); renderTree(); } catch(e) { notice(e); } finally { busy = false; } };
+el('refresh').onclick = async () => { if(!folder || busy) return; busy = true; try { imageData.clear(); folder = await invoke<Folder>('list_files'); renderTree(); } catch(e) { notice(e); } finally { busy = false; } };
 el('cancel-leave').onclick = () => { afterLeave = null; el<HTMLDialogElement>('unsaved').close(); };
 el<HTMLDialogElement>('unsaved').oncancel = () => { afterLeave = null; };
 async function finishLeave(keep: boolean) {
@@ -837,6 +887,9 @@ document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'e') {
     e.preventDefault(); if (path && !document.querySelector('dialog[open]')) setMode(!editMode); return;
   }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
+    e.preventDefault(); if (!document.querySelector('dialog[open]')) startNew('file'); return;
+  }
   if ((e.ctrlKey || e.metaKey) && ['s','o','k'].includes(e.key.toLowerCase())) {
     e.preventDefault(); if(document.querySelector('dialog[open]'))return;
     if(e.key.toLowerCase()==='s')void save(); else if(e.key.toLowerCase()==='o')void chooseTarget(e.shiftKey ? 'folder' : 'file'); else focusFileFilter();
@@ -852,9 +905,12 @@ el('read').title = el('edit').title = `Switch Read and Edit (${shortcutModifier}
 el('open-file').title = `Open file (${shortcutModifier}+O)`;
 el('open-folder').title = `Open folder (${shortcutModifier}+Shift+O)`;
 el('save').title = `Save (${shortcutModifier}+S)`;
+el('new-file').title = `New note in the selected folder (${shortcutModifier}+N)`;
+el('new-folder').title = 'New folder in the selected folder';
 const shortcuts: [string[], string][] = [
   [[shortcutModifier, 'O'], 'Open a file'],
   [[shortcutModifier, 'Shift', 'O'], 'Open a folder'],
+  [[shortcutModifier, 'N'], 'New note in the selected folder'],
   [[shortcutModifier, 'S'], 'Save the note'],
   [[shortcutModifier, 'E'], 'Switch between Read and Edit'],
   [[shortcutModifier, 'K'], 'Filter files; Enter opens the first match'],
