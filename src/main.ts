@@ -13,6 +13,7 @@ import { fileMatches } from './filter';
 import { parseEmbeds, resolveEmbed } from './embeds';
 import { icon, hydrateIcons } from './icons';
 import { isWithin, referencesEntry } from './references';
+import { version as appVersion } from '../package.json';
 import './style.css';
 
 interface Entry { path: string; name: string; kind: 'folder' | 'note' | 'image' | 'file'; tags: string[]; title: string | null }
@@ -36,6 +37,7 @@ const editorStates = new Map<string, EditorState>();
 const closedFolders = new Set<string>();
 /** Image data for the open note, so re-renders while typing skip the disk. Cleared on note load and file changes. */
 const imageData = new Map<string, Promise<string>>();
+el('version').textContent = `v${appVersion}`;
 function readImage(imagePath: string): Promise<string> {
   let data = imageData.get(imagePath);
   if (!data) {
